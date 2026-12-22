@@ -7,9 +7,17 @@ CC     = gcc
 CFLAGS = -std=c11 -Wall -Wextra -pedantic -pthread
 
 # Phony targets are not actual files on disk
-.PHONY: all clean
+.PHONY: all clean debug tsan
 
 all: server client
+
+# Debug build for gdb / Valgrind (run `make clean` before switching builds)
+debug:
+	$(MAKE) CFLAGS="$(CFLAGS) -g -O0" all
+
+# ThreadSanitizer build to catch data races (run `make clean` before switching builds)
+tsan:
+	$(MAKE) CFLAGS="$(CFLAGS) -fsanitize=thread -g -O1" all
 
 server: server.o common.o
 	$(CC) $(CFLAGS) -o server server.o common.o
