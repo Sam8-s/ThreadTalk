@@ -110,6 +110,141 @@ static int is_valid_username(const char *name) {
     return 1;
 }
 
+/*
+ * Send the current online user list ("USERS <count> <a,b,c>\n") to `slot`.
+ * Returns 0 on success, -1 if sending to `slot` failed.
+ */
+static int handle_users_cmd(int slot, char *out, size_t out_size) {
+    char list[MAX_CLIENTS * (MAX_NAME_LEN + 1) + 1];
+    size_t pos = 0;
+    int count = 0;
+    list[0] = '\0';
+
+    lock_clients();
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (!clients[i].in_use || clients[i].name[0] == '\0') {
+            continue;
+        }
+        if (count > 0 && pos < sizeof(list) - 1) {
+            list[pos++] = ',';
+        }
+        size_t nlen = strlen(clients[i].name);
+        if (pos + nlen < sizeof(list)) {
+            memcpy(list + pos, clients[i].name, nlen);
+            pos += nlen;
+        }
+        count++;
+    }
+    list[pos] = '\0';
+
+    int sr = 0;
+    int ulen = snprintf(out, out_size, "USERS %d %s\n", count, list);
+    if (ulen > 0 && (size_t)ulen < out_size) {
+        sr = send_to_slot_locked(slot, out, (size_t)ulen);
+    }
+    unlock_clients();
+    return sr;
+}
+
+/*
+ * Handle "/msg <user> <text>".
+ * Sends "PM <from> <text>\n" only to the recipient and "SENT <to> <text>\n"
+ * back to the sender. Returns 0 on success, -1 if sending to sender failed.
+ */
+static int handle_msg_cmd(int slot,
+                          const char *my_name,
+                          const char *line,
+                          char *out,
+                          size_t out_size) {
+    if (strcmp(line, "/msg") == 0) {
+        static const char err[] = "ERR missing user and text\n";
+        lock_clients();
+        int sr = send_to_slot_locked(slot, err, sizeof(err) - 1);
+        unlock_clients();
+        return sr;
+    }
+
+    const char *p = line + 5; /* skip "/msg " */
+    while (*p == ' ') {
+        p++;
+    }
+    if (*p == '\0') {
+        static const char err[] = "ERR missing user and text\n";
+        lock_clients();
+        int sr = send_to_slot_locked(slot, err, sizeof(err) - 1);
+        unlock_clients();
+        return sr;
+    }
+
+    const char *target_start = p;
+    while (*p != '\0' && *p != ' ') {
+        p++;
+    }
+    size_t target_len = (size_t)(p - target_start);
+
+    while (*p == ' ') {
+        p++;
+    }
+    if (*p == '\0') {
+        static const char err[] = "ERR missing text\n";
+        lock_clients();
+        int sr = send_to_slot_locked(slot, err, sizeof(err) - 1);
+        unlock_clients();
+        return sr;
+    }
+
+    if (target_len > MAX_NAME_LEN) {
+        static const char err[] = "ERR unknown user\n";
+        lock_clients();
+        int sr = send_to_slot_locked(slot, err, sizeof(err) - 1);
+        unlock_clients();
+        return sr;
+    }
+
+    char target[MAX_NAME_LEN + 1];
+    memcpy(target, target_start, target_len);
+    target[target_len] = '\0';
+
+    int sr = 0;
+    lock_clients();
+    int target_slot = -1;
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (clients[i].in_use &&
+            clients[i].name[0] != '\0' &&
+            strcmp(clients[i].name, target) == 0) {
+            target_slot = i;
+            break;
+        }
+    }
+
+    if (target_slot < 0) {
+        static const char err[] = "ERR unknown user\n";
+        sr = send_to_slot_locked(slot, err, sizeof(err) - 1);
+        unlock_clients();
+        return sr;
+    }
+
+    int pm_len = snprintf(out, out_size, "PM %s %s\n", my_name, p);
+    if (pm_len < 0 || (size_t)pm_len >= out_size) {
+        unlock_clients();
+        return 0;
+    }
+
+    if (send_to_slot_locked(target_slot, out, (size_t)pm_len) < 0) {
+        static const char err[] = "ERR failed to deliver message\n";
+        sr = send_to_slot_locked(slot, err, sizeof(err) - 1);
+        unlock_clients();
+        return sr;
+    }
+
+    int sent_len = snprintf(out, out_size, "SENT %s %s\n", target, p);
+    if (sent_len > 0 && (size_t)sent_len < out_size) {
+        sr = send_to_slot_locked(slot, out, (size_t)sent_len);
+    }
+    unlock_clients();
+    return sr;
+}
+
 static void *client_thread(void *arg) {
     int slot = *(int *)arg;
     free(arg);
@@ -211,7 +346,7 @@ static void *client_thread(void *arg) {
         fflush(stdout);
     }
 
-    /* 2. Chat loop: Step 4 broadcasts all non-empty lines */
+    /* 2. Chat loop: handle slash commands or broadcast plain text */
     for (;;) {
         int r = read_line(&reader, line, sizeof(line));
         if (r == READ_LINE_EOF || r == READ_LINE_ERROR) {
@@ -229,6 +364,33 @@ static void *client_thread(void *arg) {
         }
 
         if (line[0] == '\0') {
+            continue;
+        }
+
+        if (line[0] == '/') {
+            if (strcmp(line, "/quit") == 0) {
+                break;
+            }
+            if (strcmp(line, "/users") == 0) {
+                if (handle_users_cmd(slot, out, sizeof(out)) < 0) {
+                    break;
+                }
+                continue;
+            }
+            if (strcmp(line, "/msg") == 0 || strncmp(line, "/msg ", 5) == 0) {
+                if (handle_msg_cmd(slot, my_name, line, out, sizeof(out)) < 0) {
+                    break;
+                }
+                continue;
+            }
+
+            static const char err[] = "ERR unknown command\n";
+            lock_clients();
+            int sr = send_to_slot_locked(slot, err, sizeof(err) - 1);
+            unlock_clients();
+            if (sr < 0) {
+                break;
+            }
             continue;
         }
 
@@ -321,7 +483,7 @@ int main(void) {
         goto cleanup;
     }
 
-    printf("Server listening on port %d (max %d clients, Step 4: broadcast chat)...\n",
+    printf("Server listening on port %d (max %d clients, Step 5: commands & ERR cases)...\n",
            CHAT_PORT, MAX_CLIENTS);
     fflush(stdout);
 
