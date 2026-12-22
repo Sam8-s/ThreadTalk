@@ -9,11 +9,22 @@ CFLAGS = -std=c11 -Wall -Wextra -pedantic -pthread
 # Phony targets are not actual files on disk
 .PHONY: all clean
 
-# Step 1 placeholder target so `make` succeeds before .c files exist.
-# In Step 2, this will compile server and client.
-all:
-	@echo "Step 1 complete: Makefile is valid. Source files will be added in Step 2."
+all: server client
 
-# Remove build outputs (binaries and object files will be listed as we add them)
+server: server.o common.o
+	$(CC) $(CFLAGS) -o server server.o common.o
+
+client: client.o common.o
+	$(CC) $(CFLAGS) -o client client.o common.o
+
+server.o: server.c common.h
+	$(CC) $(CFLAGS) -c server.c -o server.o
+
+client.o: client.c common.h
+	$(CC) $(CFLAGS) -c client.c -o client.o
+
+common.o: common.c common.h
+	$(CC) $(CFLAGS) -c common.c -o common.o
+
 clean:
-	@rm -f server client *.o
+	rm -f server client *.o
