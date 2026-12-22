@@ -18,6 +18,9 @@
     const chatForm = document.getElementById('chat-form');
     const messageInput = document.getElementById('message-input');
 
+    const MAX_LINE_BYTES = 1024;
+    const textEncoder = new TextEncoder();
+
     let ws = null;
     let myName = '';
     let pendingName = '';
@@ -306,10 +309,20 @@
             return;
         }
 
-        if (pmTarget) {
-            sendRawLine(`/msg ${pmTarget} ${text}`);
-        } else {
-            sendRawLine(text);
+        const line = pmTarget ? `/msg ${pmTarget} ${text}` : text;
+        const byteLen = textEncoder.encode(line).length;
+        if (byteLen > MAX_LINE_BYTES) {
+            appendMessage(
+                'msg-error',
+                'Error:',
+                `Message too long (${byteLen} bytes; max ${MAX_LINE_BYTES} bytes UTF-8).`
+            );
+            messageInput.focus();
+            return;
+        }
+
+        sendRawLine(line);
+        if (!pmTarget && !text.startsWith('/')) {
             /* Server does not echo broadcasts back to sender, so display locally */
             appendMessage('msg-self', `${myName}:`, text);
         }
