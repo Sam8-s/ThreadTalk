@@ -13,6 +13,9 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+/* Room for "MSG " + 16-char name + " " + 1024-byte text + "\n\0" */
+#define MAX_MSG_BUF (MAX_LINE_LEN + MAX_NAME_LEN + 64)
+
 /*
  * One slot per possible connected client (BUILD_SPEC.md section 5).
  * Every read or write of `clients` and `client_count` happens while
@@ -21,7 +24,7 @@
 typedef struct {
     int in_use;
     int fd;
-    char name[MAX_NAME_LEN + 1]; /* unused until Step 4 usernames */
+    char name[MAX_NAME_LEN + 1]; /* empty string until username is accepted */
 } client_slot_t;
 
 static client_slot_t clients[MAX_CLIENTS];
@@ -51,6 +54,62 @@ static void unlock_clients(void) {
     }
 }
 
+/*
+ * Send a message to one slot while holding clients_mutex so messages from
+ * different threads never interleave. If send_all() fails, shut down that
+ * socket so its own thread wakes up and handles cleanup.
+ */
+static int send_to_slot_locked(int slot, const char *msg, size_t len) {
+    if (!clients[slot].in_use || clients[slot].fd < 0) {
+        return -1;
+    }
+    if (send_all(clients[slot].fd, msg, len) < 0) {
+        if (shutdown(clients[slot].fd, SHUT_RDWR) < 0 && errno != ENOTCONN) {
+            perror("shutdown");
+        }
+        return -1;
+    }
+    return 0;
+}
+
+/*
+ * Broadcast a message to all named clients except `exclude_slot`.
+ * Unnamed connections receive no chat messages (BUILD_SPEC.md section 4).
+ * Caller must hold clients_mutex.
+ */
+static void broadcast_locked(int exclude_slot, const char *msg, size_t len) {
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (i == exclude_slot) {
+            continue;
+        }
+        if (clients[i].in_use && clients[i].name[0] != '\0') {
+            (void)send_to_slot_locked(i, msg, len);
+        }
+    }
+}
+
+/*
+ * Username rule (BUILD_SPEC.md section 4):
+ * 1 to 16 ASCII characters from A-Z, a-z, 0-9, or '_'.
+ */
+static int is_valid_username(const char *name) {
+    size_t len = strlen(name);
+    if (len < 1 || len > MAX_NAME_LEN) {
+        return 0;
+    }
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)name[i];
+        int ok = (c >= 'A' && c <= 'Z') ||
+                 (c >= 'a' && c <= 'z') ||
+                 (c >= '0' && c <= '9') ||
+                 (c == '_');
+        if (!ok) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static void *client_thread(void *arg) {
     int slot = *(int *)arg;
     free(arg);
@@ -60,33 +119,148 @@ static void *client_thread(void *arg) {
     int client_fd = clients[slot].fd;
     unlock_clients();
 
-    /* Step 3: echo everything this client sends until disconnect or error */
-    char buf[MAX_LINE_LEN + 2];
-    for (;;) {
-        ssize_t n = recv(client_fd, buf, sizeof(buf), 0);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            perror("recv");
-            break;
-        }
-        if (n == 0) {
-            break;
-        }
-        if (send_all(client_fd, buf, (size_t)n) < 0) {
-            perror("send_all");
-            break;
-        }
+    line_reader_t reader;
+    line_reader_init(&reader, client_fd);
+
+    char line[MAX_LINE_LEN + 1];
+    char out[MAX_MSG_BUF];
+    char my_name[MAX_NAME_LEN + 1];
+    my_name[0] = '\0';
+
+    /* 1. Prompt for a unique valid username */
+    static const char prompt[] = "SYS Enter username:\n";
+    lock_clients();
+    int prompt_rc = send_to_slot_locked(slot, prompt, sizeof(prompt) - 1);
+    unlock_clients();
+    if (prompt_rc < 0) {
+        goto cleanup;
     }
 
-    /* Release the slot under the mutex before closing the socket */
+    while (my_name[0] == '\0') {
+        int r = read_line(&reader, line, sizeof(line));
+        if (r == READ_LINE_EOF || r == READ_LINE_ERROR) {
+            goto cleanup;
+        }
+        if (r == READ_LINE_TOO_LONG) {
+            static const char err[] = "ERR line too long\n";
+            lock_clients();
+            int sr = send_to_slot_locked(slot, err, sizeof(err) - 1);
+            unlock_clients();
+            if (sr < 0) {
+                goto cleanup;
+            }
+            continue;
+        }
+
+        /* Empty lines are ignored (BUILD_SPEC.md section 4) */
+        if (line[0] == '\0') {
+            continue;
+        }
+
+        if (!is_valid_username(line)) {
+            static const char err[] =
+                "ERR invalid username (use 1-16 chars: A-Z, a-z, 0-9, _)\n";
+            lock_clients();
+            int sr = send_to_slot_locked(slot, err, sizeof(err) - 1);
+            unlock_clients();
+            if (sr < 0) {
+                goto cleanup;
+            }
+            continue;
+        }
+
+        /* Check uniqueness and claim the name under the same lock */
+        size_t name_len = strlen(line);
+        int taken = 0;
+
+        lock_clients();
+        for (int i = 0; i < MAX_CLIENTS; i++) {
+            if (clients[i].in_use &&
+                clients[i].name[0] != '\0' &&
+                strcmp(clients[i].name, line) == 0) {
+                taken = 1;
+                break;
+            }
+        }
+
+        if (taken) {
+            static const char err[] = "ERR username taken\n";
+            int sr = send_to_slot_locked(slot, err, sizeof(err) - 1);
+            unlock_clients();
+            if (sr < 0) {
+                goto cleanup;
+            }
+            continue;
+        }
+
+        memcpy(clients[slot].name, line, name_len + 1);
+        memcpy(my_name, line, name_len + 1);
+
+        int ok_len = snprintf(out, sizeof(out), "OK %s\n", my_name);
+        if (ok_len > 0 && (size_t)ok_len < sizeof(out)) {
+            (void)send_to_slot_locked(slot, out, (size_t)ok_len);
+        }
+
+        int join_len = snprintf(out, sizeof(out), "JOIN %s\n", my_name);
+        if (join_len > 0 && (size_t)join_len < sizeof(out)) {
+            broadcast_locked(slot, out, (size_t)join_len);
+        }
+        unlock_clients();
+
+        printf("[slot %d] Joined as '%s'\n", slot, my_name);
+        fflush(stdout);
+    }
+
+    /* 2. Chat loop: Step 4 broadcasts all non-empty lines */
+    for (;;) {
+        int r = read_line(&reader, line, sizeof(line));
+        if (r == READ_LINE_EOF || r == READ_LINE_ERROR) {
+            break;
+        }
+        if (r == READ_LINE_TOO_LONG) {
+            static const char err[] = "ERR line too long\n";
+            lock_clients();
+            int sr = send_to_slot_locked(slot, err, sizeof(err) - 1);
+            unlock_clients();
+            if (sr < 0) {
+                break;
+            }
+            continue;
+        }
+
+        if (line[0] == '\0') {
+            continue;
+        }
+
+        int msg_len = snprintf(out, sizeof(out), "MSG %s %s\n", my_name, line);
+        if (msg_len < 0 || (size_t)msg_len >= sizeof(out)) {
+            continue;
+        }
+
+        lock_clients();
+        broadcast_locked(slot, out, (size_t)msg_len);
+        unlock_clients();
+    }
+
+cleanup:
+    /*
+     * Free the slot and announce LEFT under the mutex before closing the fd,
+     * so no other thread sends to a closing socket.
+     */
     lock_clients();
+    int had_name = (clients[slot].name[0] != '\0');
+    clients[slot].name[0] = '\0';
     clients[slot].in_use = 0;
     clients[slot].fd = -1;
-    clients[slot].name[0] = '\0';
     client_count--;
     int active = client_count;
+
+    if (had_name) {
+        int left_len = snprintf(out, sizeof(out), "LEFT %s\n", my_name);
+        if (left_len > 0 && (size_t)left_len < sizeof(out)) {
+            broadcast_locked(slot, out, (size_t)left_len);
+        }
+    }
     unlock_clients();
 
     /* Only this client's thread closes its socket once spawned */
@@ -94,8 +268,13 @@ static void *client_thread(void *arg) {
         perror("close(client_fd)");
     }
 
-    printf("[slot %d] Client disconnected (active: %d/%d)\n",
-           slot, active, MAX_CLIENTS);
+    if (had_name) {
+        printf("[slot %d] '%s' disconnected (active: %d/%d)\n",
+               slot, my_name, active, MAX_CLIENTS);
+    } else {
+        printf("[slot %d] Unnamed client disconnected (active: %d/%d)\n",
+               slot, active, MAX_CLIENTS);
+    }
     fflush(stdout);
     return NULL;
 }
@@ -136,20 +315,19 @@ int main(void) {
         goto cleanup;
     }
 
-    /* 4. Listen with a backlog large enough for simultaneous test connections */
+    /* 4. Listen with a backlog large enough for simultaneous connections */
     if (listen(listen_fd, 64) < 0) {
         perror("listen");
         goto cleanup;
     }
 
-    printf("Server listening on port %d (max %d clients, Step 3: multithreaded echo)...\n",
+    printf("Server listening on port %d (max %d clients, Step 4: broadcast chat)...\n",
            CHAT_PORT, MAX_CLIENTS);
     fflush(stdout);
 
     /* 5. Accept loop: reserve a slot and spawn a detached thread per client */
     for (;;) {
         struct sockaddr_in client_addr;
-        /* Reset client_len before every accept() because accept() modifies it */
         socklen_t client_len = sizeof(client_addr);
         int client_fd = accept(listen_fd, (struct sockaddr *)&client_addr, &client_len);
         if (client_fd < 0) {
@@ -160,7 +338,6 @@ int main(void) {
             goto cleanup;
         }
 
-        /* Find and reserve a free slot while holding the mutex */
         int slot = -1;
         int active = 0;
         lock_clients();
@@ -178,7 +355,6 @@ int main(void) {
         unlock_clients();
 
         if (slot < 0) {
-            /* All 50 slots are occupied: refuse politely and close immediately */
             static const char full_msg[] = "ERR server full\n";
             if (send_all(client_fd, full_msg, sizeof(full_msg) - 1) < 0) {
                 perror("send_all(full_msg)");
@@ -192,11 +368,6 @@ int main(void) {
             continue;
         }
 
-        /*
-         * Heap-allocate the slot index so each thread gets its own copy.
-         * Passing &slot would be a race because the next loop iteration
-         * could overwrite `slot` before the new thread reads it.
-         */
         int *slot_arg = malloc(sizeof(*slot_arg));
         if (slot_arg == NULL) {
             perror("malloc");
@@ -230,10 +401,6 @@ int main(void) {
             continue;
         }
 
-        /*
-         * Detach the thread so the OS automatically reclaims its resources
-         * when it finishes, instead of requiring pthread_join().
-         */
         rc = pthread_detach(tid);
         if (rc != 0) {
             fprintf(stderr, "pthread_detach: %s\n", strerror(rc));
@@ -241,18 +408,16 @@ int main(void) {
 
         char ip_buf[INET_ADDRSTRLEN];
         if (inet_ntop(AF_INET, &client_addr.sin_addr, ip_buf, sizeof(ip_buf)) != NULL) {
-            printf("[slot %d] Client connected from %s:%u (active: %d/%d)\n",
+            printf("[slot %d] Connected from %s:%u (active: %d/%d)\n",
                    slot, ip_buf, (unsigned)ntohs(client_addr.sin_port),
                    active, MAX_CLIENTS);
         } else {
             perror("inet_ntop");
-            printf("[slot %d] Client connected (active: %d/%d)\n",
+            printf("[slot %d] Connected (active: %d/%d)\n",
                    slot, active, MAX_CLIENTS);
         }
         fflush(stdout);
     }
-
-    exit_code = EXIT_SUCCESS;
 
 cleanup:
     if (listen_fd >= 0 && close(listen_fd) < 0) {
