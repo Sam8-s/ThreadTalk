@@ -1,0 +1,20 @@
+# Compiled C binaries and object files
+server
+client
+*.o
+*.out
+
+# Debug / sanitizer / Valgrind artifacts
+vgcore.*
+*.dSYM/
+
+# Node.js dependencies (Step 8)
+web/node_modules/
+
+# Environment / editor / OS junk files
+.env
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
