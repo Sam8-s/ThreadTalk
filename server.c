@@ -4,22 +4,29 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <unistd.h>
 
 /* Room for "MSG " + 16-char name + " " + 1024-byte text + "\n\0" */
 #define MAX_MSG_BUF (MAX_LINE_LEN + MAX_NAME_LEN + 64)
 
+/* Send timeout so a slow client cannot hold clients_mutex indefinitely */
+#define SEND_TIMEOUT_SEC 2
+
 /*
  * One slot per possible connected client (BUILD_SPEC.md section 5).
- * Every read or write of `clients` and `client_count` happens while
- * holding `clients_mutex`.
+ * Every read or write of `clients`, `client_count`, and `server_shutting_down`
+ * happens while holding `clients_mutex`.
  */
 typedef struct {
     int in_use;
@@ -29,7 +36,12 @@ typedef struct {
 
 static client_slot_t clients[MAX_CLIENTS];
 static int client_count = 0;
+static int server_shutting_down = 0;
 static pthread_mutex_t clients_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t clients_cond = PTHREAD_COND_INITIALIZER;
+
+/* Self-pipe used by the SIGINT/SIGTERM handler to wake up poll() safely */
+static int shutdown_pipe[2] = { -1, -1 };
 
 static void die_pthread(const char *what, int rc) {
     /*
@@ -55,9 +67,33 @@ static void unlock_clients(void) {
 }
 
 /*
+ * Async-signal-safe handler: ONLY writes one byte to the self-pipe.
+ * Preserves errno so interrupted code never sees a changed errno.
+ */
+static void handle_shutdown_signal(int sig) {
+    (void)sig;
+    int saved_errno = errno;
+    char byte = 1;
+    ssize_t n = write(shutdown_pipe[1], &byte, 1);
+    (void)n; /* EAGAIN just means a shutdown byte is already queued */
+    errno = saved_errno;
+}
+
+static int set_nonblocking(int fd) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0) {
+        return -1;
+    }
+    if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        return -1;
+    }
+    return 0;
+}
+
+/*
  * Send a message to one slot while holding clients_mutex so messages from
- * different threads never interleave. If send_all() fails, shut down that
- * socket so its own thread wakes up and handles cleanup.
+ * different threads never interleave. If send_all() fails (including timeout),
+ * shut down that socket so its own thread wakes up and handles cleanup.
  */
 static int send_to_slot_locked(int slot, const char *msg, size_t len) {
     if (!clients[slot].in_use || clients[slot].fd < 0) {
@@ -406,18 +442,18 @@ static void *client_thread(void *arg) {
 
 cleanup:
     /*
-     * Free the slot and announce LEFT under the mutex before closing the fd,
-     * so no other thread sends to a closing socket.
+     * Free the slot and announce LEFT (unless shutting down) under the mutex,
+     * then close the socket, and only then decrement client_count and signal
+     * clients_cond so main() does not exit while any fd is still open.
      */
     lock_clients();
     int had_name = (clients[slot].name[0] != '\0');
+    int announce_left = (had_name && !server_shutting_down);
     clients[slot].name[0] = '\0';
     clients[slot].in_use = 0;
     clients[slot].fd = -1;
-    client_count--;
-    int active = client_count;
 
-    if (had_name) {
+    if (announce_left) {
         int left_len = snprintf(out, sizeof(out), "LEFT %s\n", my_name);
         if (left_len > 0 && (size_t)left_len < sizeof(out)) {
             broadcast_locked(slot, out, (size_t)left_len);
@@ -429,6 +465,17 @@ cleanup:
     if (close(client_fd) < 0) {
         perror("close(client_fd)");
     }
+
+    lock_clients();
+    client_count--;
+    int active = client_count;
+    if (active == 0) {
+        int crc = pthread_cond_signal(&clients_cond);
+        if (crc != 0) {
+            die_pthread("pthread_cond_signal", crc);
+        }
+    }
+    unlock_clients();
 
     if (had_name) {
         printf("[slot %d] '%s' disconnected (active: %d/%d)\n",
@@ -451,21 +498,45 @@ int main(void) {
         clients[i].name[0] = '\0';
     }
 
-    /* 1. Create an IPv4 TCP socket */
+    /* 1. Create the self-pipe BEFORE installing signal handlers */
+    if (pipe(shutdown_pipe) < 0) {
+        perror("pipe");
+        goto cleanup;
+    }
+    if (set_nonblocking(shutdown_pipe[0]) < 0 ||
+        set_nonblocking(shutdown_pipe[1]) < 0) {
+        perror("fcntl(shutdown_pipe)");
+        goto cleanup;
+    }
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_shutdown_signal;
+    if (sigemptyset(&sa.sa_mask) < 0) {
+        perror("sigemptyset");
+        goto cleanup;
+    }
+    sa.sa_flags = 0;
+    if (sigaction(SIGINT, &sa, NULL) < 0 || sigaction(SIGTERM, &sa, NULL) < 0) {
+        perror("sigaction");
+        goto cleanup;
+    }
+
+    /* 2. Create an IPv4 TCP socket */
     listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd < 0) {
         perror("socket");
         goto cleanup;
     }
 
-    /* 2. Allow immediate restart on the same port after close */
+    /* 3. Allow immediate restart on the same port after close */
     int opt = 1;
     if (setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) < 0) {
         perror("setsockopt(SO_REUSEADDR)");
         goto cleanup;
     }
 
-    /* 3. Bind to all local interfaces on port 8080 */
+    /* 4. Bind to all local interfaces on port 8080 */
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
@@ -477,27 +548,78 @@ int main(void) {
         goto cleanup;
     }
 
-    /* 4. Listen with a backlog large enough for simultaneous connections */
+    /* 5. Listen with a backlog large enough for simultaneous connections */
     if (listen(listen_fd, 64) < 0) {
         perror("listen");
         goto cleanup;
     }
 
-    printf("Server listening on port %d (max %d clients, Step 5: commands & ERR cases)...\n",
+    /*
+     * Non-blocking listen_fd avoids blocking inside accept() if a signal
+     * arrives between poll() returning and accept() running.
+     */
+    if (set_nonblocking(listen_fd) < 0) {
+        perror("fcntl(listen_fd)");
+        goto cleanup;
+    }
+
+    printf("Server listening on port %d (max %d clients, press Ctrl+C to shut down)...\n",
            CHAT_PORT, MAX_CLIENTS);
     fflush(stdout);
 
-    /* 5. Accept loop: reserve a slot and spawn a detached thread per client */
+    /* 6. poll() on both the listening socket and the shutdown self-pipe */
+    struct pollfd fds[2];
+    fds[0].fd = listen_fd;
+    fds[0].events = POLLIN;
+    fds[1].fd = shutdown_pipe[0];
+    fds[1].events = POLLIN;
+
+    int graceful_shutdown = 0;
+
     for (;;) {
+        fds[0].revents = 0;
+        fds[1].revents = 0;
+
+        int prc = poll(fds, 2, -1);
+        if (prc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            perror("poll");
+            goto cleanup;
+        }
+
+        if (fds[1].revents & (POLLIN | POLLERR | POLLHUP)) {
+            graceful_shutdown = 1;
+            break;
+        }
+
+        if (!(fds[0].revents & POLLIN)) {
+            continue;
+        }
+
         struct sockaddr_in client_addr;
         socklen_t client_len = sizeof(client_addr);
         int client_fd = accept(listen_fd, (struct sockaddr *)&client_addr, &client_len);
         if (client_fd < 0) {
-            if (errno == EINTR) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
                 continue;
             }
             perror("accept");
             goto cleanup;
+        }
+
+        /* Apply a 2-second send timeout so a slow client cannot stall everyone */
+        struct timeval snd_tv;
+        snd_tv.tv_sec = SEND_TIMEOUT_SEC;
+        snd_tv.tv_usec = 0;
+        if (setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO,
+                       &snd_tv, sizeof(snd_tv)) < 0) {
+            perror("setsockopt(SO_SNDTIMEO)");
+            if (close(client_fd) < 0) {
+                perror("close(client_fd)");
+            }
+            continue;
         }
 
         int slot = -1;
@@ -581,9 +703,56 @@ int main(void) {
         fflush(stdout);
     }
 
+    if (graceful_shutdown) {
+        printf("\nShutting down server...\n");
+        fflush(stdout);
+
+        /* Stop accepting new connections first */
+        if (close(listen_fd) < 0) {
+            perror("close(listen_fd)");
+        }
+        listen_fd = -1;
+
+        /* Notify all connected clients and wake up their threads */
+        static const char shutdown_msg[] = "SYS Server shutting down\n";
+        lock_clients();
+        server_shutting_down = 1;
+        for (int i = 0; i < MAX_CLIENTS; i++) {
+            if (clients[i].in_use && clients[i].fd >= 0) {
+                (void)send_all(clients[i].fd, shutdown_msg,
+                               sizeof(shutdown_msg) - 1);
+                if (shutdown(clients[i].fd, SHUT_RDWR) < 0 && errno != ENOTCONN) {
+                    perror("shutdown");
+                }
+            }
+        }
+
+        /* Wait until every client thread has closed its socket and exited */
+        while (client_count > 0) {
+            int wrc = pthread_cond_wait(&clients_cond, &clients_mutex);
+            if (wrc != 0) {
+                die_pthread("pthread_cond_wait", wrc);
+            }
+        }
+        unlock_clients();
+
+        printf("All clients disconnected. Server exited cleanly.\n");
+        fflush(stdout);
+    }
+
+    exit_code = EXIT_SUCCESS;
+
 cleanup:
     if (listen_fd >= 0 && close(listen_fd) < 0) {
         perror("close(listen_fd)");
+        exit_code = EXIT_FAILURE;
+    }
+    if (shutdown_pipe[0] >= 0 && close(shutdown_pipe[0]) < 0) {
+        perror("close(shutdown_pipe[0])");
+        exit_code = EXIT_FAILURE;
+    }
+    if (shutdown_pipe[1] >= 0 && close(shutdown_pipe[1]) < 0) {
+        perror("close(shutdown_pipe[1])");
         exit_code = EXIT_FAILURE;
     }
     return exit_code;
