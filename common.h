@@ -6,6 +6,8 @@
 
 /* Protocol limits from BUILD_SPEC.md section 4 */
 #define CHAT_PORT    8080
+#define MAX_CLIENTS  50
+#define MAX_NAME_LEN 16
 #define MAX_LINE_LEN 1024
 
 /*
