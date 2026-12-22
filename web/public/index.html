@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>TCP Group Chat</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">TCP Group Chat</div>
+      <div class="topbar-right">
+        <span id="status-badge" class="status status-disconnected">Disconnected</span>
+        <button id="leave-btn" class="btn btn-secondary hidden" type="button">Leave</button>
+      </div>
+    </header>
+
+    <!-- Username login screen -->
+    <main id="login-screen" class="login-screen">
+      <div class="login-card">
+        <h1>Join the chat</h1>
+        <p class="hint">1-16 characters: letters, numbers, or underscore (<code>_</code>).</p>
+        <form id="login-form" class="login-form">
+          <input
+            id="username-input"
+            type="text"
+            placeholder="Enter username"
+            autocomplete="off"
+            spellcheck="false"
+            required
+          >
+          <button id="join-btn" class="btn btn-primary" type="submit">Join</button>
+        </form>
+        <p id="login-error" class="error-text hidden" role="alert"></p>
+      </div>
+    </main>
+
+    <!-- Main chat workspace -->
+    <main id="chat-screen" class="chat-screen hidden">
+      <aside class="sidebar">
+        <div class="sidebar-header">
+          <span>Online</span>
+          <span id="user-count" class="count-badge">0</span>
+        </div>
+        <p class="sidebar-hint">Click a user to send a private message.</p>
+        <ul id="user-list" class="user-list"></ul>
+      </aside>
+
+      <section class="chat-pane">
+        <div id="messages" class="messages" aria-live="polite"></div>
+
+        <div id="pm-banner" class="pm-banner hidden">
+          <span id="pm-banner-text"></span>
+          <button id="pm-cancel-btn" class="link-btn" type="button">Back to everyone</button>
+        </div>
+
+        <form id="chat-form" class="chat-form">
+          <input
+            id="message-input"
+            type="text"
+            placeholder="Message everyone..."
+            autocomplete="off"
+          >
+          <button id="send-btn" class="btn btn-primary" type="submit">Send</button>
+        </form>
+      </section>
+    </main>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
